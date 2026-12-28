@@ -1232,6 +1232,8 @@ pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
     result
 }
 
+pub const APP_DISPLAY_NAME: &str = "超凡网络";
+
 #[inline]
 pub fn get_app_name() -> String {
     hbb_common::config::APP_NAME.read().unwrap().clone()

@@ -221,7 +221,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                                   ?.color
                                   ?.withOpacity(0.5)),
                         ).marginOnly(top: 5),
-                        if (!bind.isIncomingOnly()) buildPopupMenu(context)
+                        buildPopupMenu(context)
                       ],
                     ),
                   ),
@@ -358,7 +358,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                           ),
                           onHover: (value) => refreshHover.value = value,
                         ).marginOnly(right: 8, top: 4),
-                      if (!bind.isDisableSettings() && !bind.isIncomingOnly())
+                      if (!bind.isDisableSettings())
                         InkWell(
                           child: Tooltip(
                             message: translate('Change Password'),
@@ -439,6 +439,31 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         await rustDeskWinManager.closeAllSubWindows();
         await start_service(true);
       });
+    }
+    if (bind.isIncomingOnly()) {
+      if (isWindows && !bind.isDisableInstallation() && !bind.mainIsInstalled()) {
+        return buildInstallCard(
+            "", bind.isOutgoingOnly() ? "" : "install_tip", "Install",
+            () async {
+          await rustDeskWinManager.closeAllSubWindows();
+          bind.mainGotoInstall();
+        });
+      }
+      final quitButtonText =
+          bind.mainGetBuildinOption(key: kOptionQuitButtonText).trim();
+      return Align(
+        alignment: Alignment.centerRight,
+        child: OutlinedButton(
+          onPressed: () {
+            SystemNavigator.pop(); // Close the application
+            // https://github.com/flutter/flutter/issues/66631
+            if (isWindows) {
+              exit(0);
+            }
+          },
+          child: Text(quitButtonText.isEmpty ? translate('Quit') : quitButtonText),
+        ),
+      ).marginAll(14);
     }
     if (!bind.isCustomClient() &&
         updateUrl.isNotEmpty &&
@@ -572,23 +597,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           children: LinuxCards,
         );
       }
-    }
-    if (bind.isIncomingOnly()) {
-      final quitButtonText =
-          bind.mainGetBuildinOption(key: kOptionQuitButtonText).trim();
-      return Align(
-        alignment: Alignment.centerRight,
-        child: OutlinedButton(
-          onPressed: () {
-            SystemNavigator.pop(); // Close the application
-            // https://github.com/flutter/flutter/issues/66631
-            if (isWindows) {
-              exit(0);
-            }
-          },
-          child: Text(quitButtonText.isEmpty ? translate('Quit') : quitButtonText),
-        ),
-      ).marginAll(14);
     }
     return Container();
   }

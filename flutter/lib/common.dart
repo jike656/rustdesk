@@ -3095,7 +3095,7 @@ int versionCmp(String v1, String v2) {
 }
 
 String getWindowName({WindowType? overrideType}) {
-  final name = bind.mainGetAppNameSync();
+  final name = kAppDisplayName;
   switch (overrideType ?? kWindowType) {
     case WindowType.Main:
       return name;
@@ -3882,7 +3882,7 @@ class _LogoState extends State<_Logo> {
             },
           );
           return Container(
-            constraints: BoxConstraints(maxWidth: 300, maxHeight: 60),
+            constraints: BoxConstraints(maxWidth: 220, maxHeight: 190),
             child: image,
           ).marginOnly(left: 12, right: 12, top: 12);
         }
@@ -3892,7 +3892,7 @@ class _LogoState extends State<_Logo> {
   }
 }
 
-// max 300 x 60
+// max 220 x 190
 Widget loadLogo() => const _Logo();
 
 Widget loadIcon(double size) {
