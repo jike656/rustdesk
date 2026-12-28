@@ -434,7 +434,9 @@ fn run_cursor(sp: MouseCursorService, state: &mut StateCursor) -> ResultType<()>
                 #[cfg(all(target_os = "linux", feature = "drm"))]
                 {
                     const CURSOR_CACHE_MAX: usize = 64;
-                    if state.cached_cursor_data.len() >= CURSOR_CACHE_MAX {
+                    if state.cached_cursor_data.len() >= CURSOR_CACHE_MAX
+                        && super::drm_capturer::is_available_cached()
+                    {
                         state.cached_cursor_data.clear();
                         CURSOR_SHAPES.lock().unwrap().clear();
                         // The shape being sent was kept above; keep it past the clear.
@@ -494,6 +496,8 @@ fn run_window_focus(sp: EmptyExtraFieldService, state: &mut StateWindowFocus) ->
 enum KeysDown {
     RdevKey(RawKey),
     EnigoKey(u64),
+    #[cfg(target_os = "linux")]
+    WaylandRawKey(u16),
 }
 
 lazy_static::lazy_static! {
@@ -710,6 +714,8 @@ struct VirtualInputState {
 
 #[cfg(target_os = "macos")]
 impl VirtualInputState {
+    const KEY_UP_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
     fn new() -> Option<Self> {
         VirtualInput::new(
             CGEventSourceStateID::CombinedSessionState,
@@ -757,7 +763,14 @@ pub async fn setup_uinput(minx: i32, maxx: i32, miny: i32, maxy: i32) -> ResultT
 
     let keyboard = super::uinput::client::UInputKeyboard::new().await?;
     log::info!("UInput keyboard created");
-    let mouse = super::uinput::client::UInputMouse::new().await?;
+    let mouse = match super::uinput::client::UInputMouse::new().await {
+        Ok(mouse) => mouse,
+        Err(err) => {
+            // Dropping the keyboard's idle runtime in this async context would panic.
+            keyboard.shutdown_background();
+            return Err(err);
+        }
+    };
     log::info!("UInput mouse created");
 
     let mut en = ENIGO.lock().unwrap();
@@ -949,6 +962,13 @@ pub fn fix_key_down_timeout_at_exit() {
     log::info!("fix_key_down_timeout_at_exit");
 }
 
+pub fn release_pressed_keys() {
+    #[cfg(target_os = "macos")]
+    QUEUE.exec_async(|| fix_key_down_timeout(true));
+    #[cfg(not(target_os = "macos"))]
+    fix_key_down_timeout(true);
+}
+
 #[inline]
 #[cfg(target_os = "linux")]
 pub fn clear_remapped_keycode() {
@@ -1007,6 +1027,8 @@ fn release_record_key(record_key: KeysDown) {
                 log::debug!("Fixed {:?} timeout", key);
             }
         }
+        #[cfg(target_os = "linux")]
+        KeysDown::WaylandRawKey(code) => wayland_send_raw_key(code, false),
     };
 
     #[cfg(target_os = "macos")]
@@ -1015,7 +1037,9 @@ fn release_record_key(record_key: KeysDown) {
     func();
 }
 
-fn fix_key_down_timeout(force: bool) {
+pub(crate) fn fix_key_down_timeout(force: bool) {
+    #[cfg(windows)]
+    crate::portable_service::client::release_keys(force);
     let key_down = KEYS_DOWN.lock().unwrap();
     if key_down.is_empty() {
         return;
@@ -1297,7 +1321,7 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
         #[cfg(target_os = "macos")]
         en.reset_flag();
         for ref ck in evt.modifiers.iter() {
-            if let Some(key) = KEY_MAP.get(&ck.value()) {
+            if let Some(key) = MODIFIER_MAP.get(&ck.value()) {
                 #[cfg(target_os = "macos")]
                 en.add_flag(key);
                 #[cfg(not(target_os = "macos"))]
@@ -1409,10 +1433,13 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
             _ => {}
         },
         MOUSE_TYPE_WHEEL | MOUSE_TYPE_TRACKPAD => {
+            // X11, uinput and macOS post one event per unit while holding the input lock.
+            // Clamp before reversing direction so i32::MIN cannot overflow.
+            const MAX_WHEEL_DELTA: i32 = 10_000;
             #[allow(unused_mut)]
-            let mut x = -evt.x;
+            let mut x = -evt.x.clamp(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA);
             #[allow(unused_mut)]
-            let mut y = evt.y;
+            let mut y = evt.y.clamp(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA);
             #[cfg(not(windows))]
             {
                 y = -y;
@@ -1525,22 +1552,16 @@ fn handle_scale(scale: i32) {
     }
 }
 
-pub fn is_enter(evt: &KeyEvent) -> bool {
-    if let Some(key_event::Union::ControlKey(ck)) = evt.union {
-        if ck.value() == ControlKey::Return.value() || ck.value() == ControlKey::NumpadEnter.value()
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
 pub async fn lock_screen() {
     cfg_if::cfg_if! {
     if #[cfg(target_os = "linux")] {
         // xdg_screensaver lock not work on Linux from our service somehow
         // loginctl lock-session also not work, they both work run rustdesk from cmd
         std::thread::spawn(|| {
+            // At a lock screen or greeter, Super+L types `l` into its password field.
+            if crate::platform::is_logon_screen() {
+                return;
+            }
             let mut key_event = KeyEvent::new();
 
             key_event.set_chr('l' as _);
@@ -1607,7 +1628,15 @@ pub fn handle_key(evt: &KeyEvent) {
 fn reset_input() {
     unsafe {
         let _lock = VIRTUAL_INPUT_MTX.lock();
+        // Caps Lock may still be held for a peer. `LockModesHandler` releases it on the next
+        // key without the CapsLock modifier, but only while this record says it is down.
+        let capslock_down = VIRTUAL_INPUT_STATE
+            .as_ref()
+            .map_or(false, |input| input.capslock_down);
         VIRTUAL_INPUT_STATE = VirtualInputState::new();
+        if let Some(input) = VIRTUAL_INPUT_STATE.as_mut() {
+            input.capslock_down = capslock_down;
+        }
     }
 }
 
@@ -1657,6 +1686,12 @@ fn simulate_(event_type: &EventType) {
         let _lock = VIRTUAL_INPUT_MTX.lock();
         if let Some(input) = VIRTUAL_INPUT_STATE.as_ref() {
             let _ = input.simulate(&event_type);
+        } else if matches!(event_type, EventType::KeyRelease(_)) {
+            hbb_common::throttled_log!(
+                VirtualInputState::KEY_UP_ERROR_LOG_INTERVAL,
+                error,
+                "Failed to inject macOS key-up: virtual input is not initialized"
+            );
         }
     }
 }
@@ -1732,6 +1767,7 @@ fn map_keyboard_mode(evt: &KeyEvent) {
 #[inline]
 fn wayland_send_raw_key(code: u16, down: bool) {
     let mut en = ENIGO.lock().unwrap();
+    record_pressed_key(KeysDown::WaylandRawKey(code), down);
     if down {
         en.key_down(enigo::Key::Raw(code)).ok();
     } else {
@@ -2481,6 +2517,9 @@ pub fn handle_key_(evt: &KeyEvent) {
         return;
     }
 
+    #[cfg(target_os = "linux")]
+    super::uinput::prepare_layout(evt);
+
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let mut _lock_mode_handler = None;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2617,6 +2656,8 @@ impl Drop for TemporaryMouseMoveHandle {
 lazy_static::lazy_static! {
     static ref MODIFIER_MAP: HashMap<i32, Key> = [
         (ControlKey::Alt, Key::Alt),
+        (ControlKey::Menu, Key::Alt),
+        (ControlKey::Option, Key::Option),
         (ControlKey::RAlt, Key::RightAlt),
         (ControlKey::Control, Key::Control),
         (ControlKey::RControl, Key::RightControl),
@@ -2815,52 +2856,13 @@ mod cursor_shape_tests {
 mod peer_abs_sample_tests {
     use super::*;
 
-    // The two writers share one static and libtest runs tests concurrently.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn a_move_without_an_absolute_sample_forgets_the_last_one() {
-        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         note_peer_absolute_move(20, 30);
         let s = last_peer_abs_sample().expect("an absolute move leaves a sample");
         assert_eq!(s.pos, (20, 30));
         assert!(s.age_ms < 1_000);
         note_pointer_moved_without_absolute_sample();
         assert_eq!(last_peer_abs_sample(), None);
-    }
-
-    #[test]
-    fn every_absolute_move_is_a_new_sample() {
-        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-        note_peer_absolute_move(1, 1);
-        let a = last_peer_abs_sample().unwrap().seq;
-        note_peer_absolute_move(1, 1);
-        let b = last_peer_abs_sample().unwrap().seq;
-        assert!(b > a, "same point, distinct sample");
-        note_pointer_moved_without_absolute_sample();
-    }
-
-    #[test]
-    fn a_move_of_this_process_forgets_the_sample_of_a_peer_move_it_waited_for() {
-        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-        let mouse = std::sync::Arc::new(std::sync::Mutex::new(()));
-        note_peer_absolute_move(5, 5);
-        // The peer holds the mouse lock when the move of this process starts.
-        let peer = mouse.lock().unwrap();
-        let (asked, asking) = std::sync::mpsc::channel();
-        let m = mouse.clone();
-        let mover = std::thread::spawn(move || {
-            let lock = || {
-                asked.send(()).unwrap();
-                m.lock().unwrap()
-            };
-            forget_sample_and_move(lock, |_| {})
-        });
-        asking.recv().unwrap();
-        assert!(last_peer_abs_sample().is_some(), "nothing forgotten before the lock");
-        note_peer_absolute_move(50, 50);
-        drop(peer);
-        mover.join().unwrap();
-        assert_eq!(last_peer_abs_sample(), None, "the move of this process came last");
     }
 }

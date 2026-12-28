@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
+import 'package:flutter_hbb/mcp/mcp_remote_window.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 
 import '../../consts.dart';
@@ -17,6 +18,7 @@ import '../../common/widgets/toolbar.dart';
 import '../../models/model.dart';
 import '../../models/input_model.dart';
 import '../../models/platform_model.dart';
+import '../../models/shortcut_model.dart';
 import '../../common/shared_state.dart';
 import '../../utils/image.dart';
 import '../widgets/remote_toolbar.dart';
@@ -40,6 +42,7 @@ class RemotePage extends StatefulWidget {
     this.sessionId,
     this.tabWindowId,
     this.password,
+    this.loginMethod = '',
     this.display,
     this.displays,
     this.tabController,
@@ -56,6 +59,7 @@ class RemotePage extends StatefulWidget {
   final int? display;
   final List<int>? displays;
   final String? password;
+  final String loginMethod;
   final ToolbarState toolbarState;
   final String? switchUuid;
   final bool? forceRelay;
@@ -162,11 +166,24 @@ class _RemotePageState extends State<RemotePage>
           _ffi.ffiModel.pi.platform, _ffi.dialogManager);
       _ffi.recordingModel
           .updateStatus(bind.sessionGetIsRecording(sessionId: _ffi.sessionId));
+      // Seed shortcut action callbacks once the session is ready, so that
+      // global keyboard shortcuts work even if the user never opens the
+      // toolbar menu. The returned list is intentionally discarded — the
+      // side effect of registering callbacks (inside toolbarControls) is
+      // what we want here.
+      if (mounted) {
+        toolbarControls(context, widget.id, _ffi);
+        registerSessionShortcutActions(_ffi,
+            tabController: widget.tabController,
+            toolbarState: widget.toolbarState);
+        registerToolbarShortcuts(context, widget.id, _ffi);
+      }
     });
     _ffi.canvasModel.initializeEdgeScrollFallback(this);
     _ffi.start(
       widget.id,
       password: widget.password,
+      loginMethod: widget.loginMethod,
       isSharedPassword: widget.isSharedPassword,
       switchUuid: widget.switchUuid,
       forceRelay: widget.forceRelay,
@@ -483,6 +500,11 @@ class _RemotePageState extends State<RemotePage>
       // unfocus the primary-focus when the whole window is lost focus,
       // and let OS to handle events instead.
       _rawKeyFocusNode.unfocus();
+    }
+    if (isLinux) {
+      // The pointer can stay over the image, so no leave replays the release
+      // of a key held when another window took the keyboard.
+      _ffi.inputModel.releaseHeldKeys();
     }
     stateGlobal.isFocused.value = false;
     _syncMacOSKeyboardGrab();
@@ -869,7 +891,7 @@ class _RemotePageState extends State<RemotePage>
   void leaveView(PointerExitEvent evt) {
     _ffi.canvasModel.disableEdgeScroll();
 
-    if (_ffi.ffiModel.keyboard) {
+    if (_ffi.ffiModel.keyboard && !_ffi.ffiModel.agentControl) {
       _ffi.inputModel.tryMoveEdgeOnExit(evt.position);
     }
 
@@ -996,6 +1018,12 @@ class _RemotePageState extends State<RemotePage>
             QualityMonitor(_ffi.qualityMonitorModel), null, null),
       ),
     );
+    // Its own listener: turning the flag must not rebuild the page, which
+    // would dismiss the open dialogs.
+    paints.add(ValueListenableBuilder<bool>(
+        valueListenable: mcpWindowActive,
+        builder: (_, active, __) =>
+            active ? AgentControlBanner(ffi: _ffi) : const Offstage()));
     return Stack(
       children: paints,
     );

@@ -10,12 +10,16 @@ import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
+import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/page_body.dart';
+import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
+import 'package:flutter_hbb/mcp/mcp_manager.dart';
 import 'package:flutter_hbb/mobile/widgets/dialog.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
+import 'package:flutter_hbb/models/shortcut_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
@@ -409,8 +413,15 @@ class _GeneralState extends State<_General> {
   @override
   Widget build(BuildContext context) {
     final scrollController = ScrollController();
+    final showMcpServer = !isWeb && !bind.isIncomingOnly();
     return ListView(
       controller: scrollController,
+      // The MCP card, once on, makes lazy scroll-extent estimates jump at the
+      // bottom.
+      cacheExtent:
+          showMcpServer && mainGetLocalBoolOptionSync(kOptionEnableMcpServer)
+              ? double.infinity
+              : null,
       children: [
         if (!isWeb) service(),
         theme(),
@@ -419,9 +430,49 @@ class _GeneralState extends State<_General> {
         if (!isWeb) audio(context),
         if (!isWeb) record(context),
         if (!isWeb) WaylandCard(),
-        other()
+        other(),
+        if (showMcpServer) mcpServer(),
+        if (!bind.isIncomingOnly()) keyboardShortcuts(),
       ],
     ).marginOnly(bottom: _kListViewBottomMargin);
+  }
+
+  Widget keyboardShortcuts() {
+    // The bindings JSON (LocalConfig key `keyboard-shortcuts`) holds three
+    // flags + the bindings list: {enabled, pass_through, bindings}. When the
+    // master is off, the pass-through toggle and the Configure entry are
+    // hidden — both are meaningless without an active matcher.
+    return StatefulBuilder(builder: (context, setLocalState) {
+      final enabled = ShortcutModel.isEnabled();
+      return _Card(title: 'Keyboard shortcuts', children: [
+        _OptionCheckBox(
+          context,
+          'Enable keyboard shortcuts in remote session',
+          kShortcutLocalConfigKey,
+          isServer: false,
+          optGetter: ShortcutModel.isEnabled,
+          optSetter: (_, v) async {
+            await ShortcutModel.setEnabled(v);
+            setLocalState(() {});
+          },
+        ),
+        if (enabled) ...[
+          _OptionCheckBox(
+            context,
+            'Pass-through to remote',
+            kShortcutLocalConfigKey,
+            isServer: false,
+            optGetter: ShortcutModel.isPassThrough,
+            optSetter: (_, v) async {
+              await ShortcutModel.setPassThrough(v);
+              setLocalState(() {});
+            },
+            trailing: const InfoTooltipIcon(tipKey: 'shortcut-passthrough-tip'),
+          ),
+          _ShortcutsConfigureRow(),
+        ],
+      ]);
+    });
   }
 
   Widget theme() {
@@ -485,6 +536,14 @@ class _GeneralState extends State<_General> {
     final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
     (isMacOS && bind.mainIsInstalled() && bind.mainIsInstalledDaemon(prompt: false) && !bind.isCustomClient());
     final children = <Widget>[
+      if (!isWeb && isWindows && !incomingOnly)
+        _OptionCheckBox(
+          context,
+          'Enable Unicode input',
+          kOptionAllowUnicodeInput,
+          isServer: false,
+          trailing: const InfoTooltipIcon(tipKey: 'unicode-input-tip'),
+        ),
       if (!isWeb && !incomingOnly)
         _OptionCheckBox(context, 'Confirm before closing multiple tabs',
             kOptionEnableConfirmClosingTabs,
@@ -671,6 +730,26 @@ class _GeneralState extends State<_General> {
       ));
     }
     return _Card(title: 'Other', children: children);
+  }
+
+  Widget mcpServer() {
+    return _Card(title: 'MCP server', children: [
+      Tooltip(
+        message: translate('mcp-server-tip'),
+        child: _OptionCheckBox(
+          context,
+          'Enable MCP server',
+          kOptionEnableMcpServer,
+          isServer: false,
+          update: (_) async {
+            await McpServerManager.instance.sync();
+            if (mounted) setState(() {});
+          },
+        ),
+      ),
+      if (mainGetLocalBoolOptionSync(kOptionEnableMcpServer))
+        const _McpConnectionInfo(),
+    ]);
   }
 
   Widget wallpaper() {
@@ -1102,6 +1181,13 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               message: translate("enable-trusted-devices-tip"),
               child: _OptionCheckBox(context, "Enable trusted devices",
                   kOptionEnableTrustedDevices,
+                  optSetter: (key, value) async {
+                try {
+                  await mainSetBoolOption(key, value);
+                } catch (error) {
+                  showToast(error.toString());
+                }
+              },
                   enabled: !locked, update: (v) {
                 setState(() {});
               }),
@@ -1119,7 +1205,21 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
       ).marginOnly(left: 30);
 
       return Column(
-        children: [tfa, bot, trust],
+        children: [
+          tfa,
+          bot,
+          trust,
+          if (mainGetBoolOptionSync(kOptionEnableTrustedDevices))
+            trustedDeviceExpiration(
+              enabled: !locked,
+              onChanged: () {
+                if (mounted) setState(() {});
+              },
+            ).marginOnly(
+              left: _kCheckBoxLeftMargin + 20 + _kContentHSubMargin,
+              top: _kContentHMargin,
+            ),
+        ],
       );
     }
 
@@ -1395,7 +1495,8 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
       _OptionCheckBox(context, 'Deny LAN discovery', 'enable-lan-discovery',
           reverse: true, enabled: enabled),
       ...directIp(context),
-      whitelist(),
+      ipList(kOptionIpBlacklist),
+      ipList(kOptionWhitelist),
       idWhitelist(),
       ...autoDisconnect(context),
       _OptionCheckBox(context, 'keep-awake-during-incoming-sessions-label',
@@ -1502,31 +1603,33 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
     ];
   }
 
-  Widget whitelist() {
+  Widget ipList(String option) {
+    final isBlacklist = option == kOptionIpBlacklist;
     bool enabled = !locked;
     // Simple temp wrapper for PR check
     tmpWrapper() {
-      RxBool hasWhitelist = whitelistNotEmpty().obs;
+      RxBool hasEntries = ipListNotEmpty(option).obs;
       update() async {
-        hasWhitelist.value = whitelistNotEmpty();
+        hasEntries.value = ipListNotEmpty(option);
       }
 
       onChanged(bool? checked) async {
-        changeWhiteList(callback: update);
+        changeIpList(option, callback: update);
       }
 
-      final isOptFixed = isOptionFixed(kOptionWhitelist);
+      final isOptFixed = isOptionFixed(option);
       return GestureDetector(
         child: Tooltip(
-          message: translate('whitelist_tip'),
+          message:
+              translate(isBlacklist ? 'ip_blacklist_tip' : 'whitelist_tip'),
           child: Obx(() => Row(
                 children: [
                   Checkbox(
-                          value: hasWhitelist.value,
+                          value: hasEntries.value,
                           onChanged: enabled && !isOptFixed ? onChanged : null)
                       .marginOnly(right: 5),
                   Offstage(
-                    offstage: !hasWhitelist.value,
+                    offstage: !hasEntries.value,
                     child: MouseRegion(
                       child: const Icon(Icons.warning_amber_rounded,
                               color: Color.fromARGB(255, 255, 204, 0))
@@ -1536,7 +1639,9 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                   ),
                   Expanded(
                       child: Text(
-                    translate('Use IP Whitelisting'),
+                    translate(isBlacklist
+                        ? 'Use IP blacklisting'
+                        : 'Use IP Whitelisting'),
                     style:
                         TextStyle(color: disabledTextColor(context, enabled)),
                   ))
@@ -1545,7 +1650,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
         ),
         onTap: enabled
             ? () {
-                onChanged(!hasWhitelist.value);
+                onChanged(!hasEntries.value);
               }
             : null,
       ).marginOnly(left: _kCheckBoxLeftMargin);
@@ -1934,6 +2039,23 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
   }
 }
 
+bool shouldShowKeyboardModeSetting() {
+  if (isWeb) return true;
+  final supportedInputSources = bind.mainSupportedInputSource();
+  if (supportedInputSources.isEmpty) return false;
+  try {
+    final sources = jsonDecode(supportedInputSources);
+    return sources is List &&
+        sources.any((source) =>
+            source is List &&
+            source.isNotEmpty &&
+            source.first != 'Input source 2');
+  } on FormatException catch (e) {
+    debugPrint('Failed to decode supported input sources: $e');
+    return false;
+  }
+}
+
 class _Display extends StatefulWidget {
   const _Display({Key? key}) : super(key: key);
 
@@ -1951,6 +2073,7 @@ class _DisplayState extends State<_Display> {
       imageQuality(context),
       codec(context),
       if (isDesktop) trackpadSpeed(context),
+      if (shouldShowKeyboardModeSetting()) keyboardMode(),
       if (!isWeb) privacyModeImpl(context),
       other(context),
     ]).marginOnly(bottom: _kListViewBottomMargin);
@@ -2079,6 +2202,26 @@ class _DisplayState extends State<_Display> {
         value: curSpeed,
         onDebouncer: onDebouncer,
       ),
+    ]);
+  }
+
+  Widget keyboardMode() {
+    return _Card(title: 'Keyboard mode', children: [
+      ComboBox(
+        keys: [kKeyMapMode, kKeyTranslateMode, kKeyLegacyMode],
+        values: [
+          translate('Map mode'),
+          translate('Translate mode'),
+          translate('Legacy mode'),
+        ],
+        initialKey: bind.mainGetUserDefaultOption(key: kOptionKeyboardMode),
+        enabled: !isOptionFixed(kOptionKeyboardMode),
+        onChanged: (mode) async {
+          await bind.mainSetUserDefaultOption(
+              key: kOptionKeyboardMode, value: mode);
+          if (mounted) setState(() {});
+        },
+      ).marginOnly(left: _kContentHMargin),
     ]);
   }
 
@@ -2657,6 +2800,8 @@ Widget _OptionCheckBox(
   bool isServer = true,
   bool Function()? optGetter,
   Future<void> Function(String, bool)? optSetter,
+  // Optional widget rendered between the label and the trailing space.
+  Widget? trailing,
 }) {
   getOpt() => optGetter != null
       ? optGetter()
@@ -2700,11 +2845,23 @@ Widget _OptionCheckBox(
             offstage: !ref.value || checkedIcon == null,
             child: checkedIcon?.marginOnly(right: 5),
           ),
-          Expanded(
+          // Without `trailing`, keep the original Expanded(Text) layout.
+          if (trailing == null)
+            Expanded(
+                child: Text(
+              translate(label),
+              style: TextStyle(color: disabledTextColor(context, enabled)),
+            ))
+          else ...[
+            Flexible(
               child: Text(
-            translate(label),
-            style: TextStyle(color: disabledTextColor(context, enabled)),
-          ))
+                translate(label),
+                style: TextStyle(color: disabledTextColor(context, enabled)),
+              ),
+            ),
+            trailing,
+            const Spacer(),
+          ],
         ],
       ),
     ).marginOnly(left: _kCheckBoxLeftMargin),
@@ -2813,6 +2970,19 @@ class _WaylandCardState extends State<WaylandCard> {
                 "true";
 
         final children = [
+          if (isLinux &&
+              bind.mainIsInstalled() &&
+              !bind.isOutgoingOnly() &&
+              !bind.isDisableSettings() &&
+              bind.mainGetCommonSync(key: 'is-drm-capture-supported') ==
+                  'true') ...[
+            _OptionCheckBox(
+                context, 'Use DRM screen capture', kOptionAllowDrmCapture),
+            Align(
+              alignment: Alignment.topLeft,
+              child: Text(translate('drm-capture-tip')),
+            ).marginOnly(left: _kCardLeftMargin),
+          ],
           if (restoreToken.isNotEmpty)
             _buildClearScreenSelection(context, restoreToken),
           if (hasShortcutsPermission)
@@ -3111,6 +3281,37 @@ class _CountDownButtonState extends State<_CountDownButton> {
   }
 }
 
+// Tappable row that pushes the shortcut configuration page.
+class _ShortcutsConfigureRow extends StatelessWidget {
+  // ignore: unused_element
+  const _ShortcutsConfigureRow({Key? key}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: () {
+        Navigator.of(context).push(MaterialPageRoute(
+          builder: (_) => const DesktopKeyboardShortcutsPage(),
+        ));
+      },
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(translate('Configure shortcuts...')),
+          ),
+          Icon(Icons.arrow_forward_ios,
+                  size: 16, color: disabledTextColor(context, true))
+              .marginOnly(right: 4),
+        ],
+      ).marginOnly(
+        left: _kCheckBoxLeftMargin,
+        top: 6,
+        bottom: 6,
+      ),
+    );
+  }
+}
+
 //#endregion
 
 //#region dialogs
@@ -3287,3 +3488,69 @@ void changeSocks5Proxy() async {
 }
 
 //#endregion
+
+class _McpConnectionInfo extends StatelessWidget {
+  const _McpConnectionInfo();
+
+  @override
+  Widget build(BuildContext context) {
+    final m = McpServerManager.instance;
+    final theme = Theme.of(context);
+    final hasError = m.lastError != null;
+    final statusColor = hasError
+        ? Colors.red
+        : (m.running ? Colors.green : theme.disabledColor);
+    final status = hasError
+        ? m.lastError!
+        : (m.running ? translate('Running') : translate('Starting...'));
+    final config = const JsonEncoder.withIndent('  ').convert(m.clientConfig());
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Container(
+              width: 8,
+              height: 8,
+              decoration:
+                  BoxDecoration(color: statusColor, shape: BoxShape.circle),
+            ).marginOnly(right: 8),
+            Flexible(
+              child: Text(status,
+                  style: TextStyle(fontSize: 13, color: statusColor),
+                  overflow: TextOverflow.ellipsis),
+            ),
+          ],
+        ),
+        Container(
+          width: double.infinity,
+          margin: const EdgeInsets.only(top: 10, bottom: 12),
+          padding: const EdgeInsets.only(left: 12, top: 9, bottom: 9),
+          decoration: BoxDecoration(
+            color: theme.colorScheme.surface,
+            border: Border.all(color: theme.dividerColor),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: SelectableText(
+                  config,
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.copy_rounded, size: 16),
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: config));
+                  showToast(translate('Copied'));
+                },
+              ),
+            ],
+          ),
+        ),
+      ],
+    ).marginOnly(left: 35, right: 10, top: 4, bottom: 8);
+  }
+}
