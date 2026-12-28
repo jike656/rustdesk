@@ -1,0 +1,23 @@
+name: Build and Release XiaoYu Remote (All Platforms)
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: xiaoyu-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    name: Build all platforms and publish release
+    uses: ./.github/workflows/flutter-build.yml
+    secrets: inherit
+    with:
+      upload-artifact: true
+      upload-tag: xiaoyu-v1.5.5-build-${{ github.run_number }}
